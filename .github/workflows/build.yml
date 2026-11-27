@@ -1,0 +1,385 @@
+name: Build mod
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 8
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: 4.10.3
+      - name: Create project files
+        run: |
+          mkdir -p proj/src/main/java/com/delzoptimize proj/src/main/resources
+          cat > proj/build.gradle <<'EOF_0'
+          buildscript {
+              repositories {
+                  mavenCentral()
+                  jcenter()
+                  maven { name = "forge"; url = "https://maven.minecraftforge.net" }
+                  maven { name = "forge-old"; url = "https://files.minecraftforge.net/maven" }
+              }
+              dependencies {
+                  classpath 'net.minecraftforge.gradle:ForgeGradle:2.3-SNAPSHOT'
+              }
+          }
+          apply plugin: 'net.minecraftforge.gradle.forge'
+
+          version = "1.0.0"
+          group = "com.delzoptimize"
+          archivesBaseName = "DelzOptimize"
+          sourceCompatibility = targetCompatibility = '1.8'
+
+          minecraft {
+              version = "1.12.2-14.23.5.2860"
+              runDir = "run"
+              mappings = "stable_39"
+          }
+
+          processResources {
+              inputs.property "version", project.version
+              from(sourceSets.main.resources.srcDirs) {
+                  include 'mcmod.info'
+                  expand 'version': project.version
+              }
+              from(sourceSets.main.resources.srcDirs) {
+                  exclude 'mcmod.info'
+              }
+          }
+          EOF_0
+          cat > proj/gradle.properties <<'EOF_1'
+          org.gradle.jvmargs=-Xmx3G
+          EOF_1
+          cat > proj/src/main/resources/mcmod.info <<'EOF_2'
+          [{
+            "modid": "delzoptimize",
+            "name": "DelzOptimize",
+            "description": "RU: Оптимизация Minecraft 1.12.2: убирает невидимые частицы, не рисует далёких мобов, помогает исправлять баги с текстурами (/fixtex или F8). EN: Optimizes Minecraft 1.12.2: removes invisible particles, skips distant mobs, helps fix texture glitches (/fixtex or F8). Contact: fan.nik.328@gmail.com. Made in Russia.",
+            "version": "${version}",
+            "mcversion": "1.12.2",
+            "authorList": ["Delz"],
+            "url": "mailto:fan.nik.328@gmail.com"
+          }]
+          EOF_2
+          cat > proj/src/main/java/com/delzoptimize/DelzOptimize.java <<'EOF_3'
+          package com.delzoptimize;
+
+          import net.minecraftforge.common.MinecraftForge;
+          import net.minecraftforge.fml.common.Mod;
+          import net.minecraftforge.fml.common.event.FMLPreInitializationEvent;
+
+          @Mod(modid = DelzOptimize.MODID, name = "DelzOptimize", version = "1.0.0",
+                  clientSideOnly = true, acceptedMinecraftVersions = "[1.12.2]")
+          public class DelzOptimize {
+              public static final String MODID = "delzoptimize";
+
+              @Mod.EventHandler
+              public void preInit(FMLPreInitializationEvent e) {
+                  OptConfig.load(e.getSuggestedConfigurationFile());
+                  MinecraftForge.EVENT_BUS.register(new ParticleCuller());
+                  MinecraftForge.EVENT_BUS.register(new EntityCuller());
+                  MinecraftForge.EVENT_BUS.register(new FpsHandler());
+                  MinecraftForge.EVENT_BUS.register(new TextureFixer());
+              }
+          }
+          EOF_3
+          cat > proj/src/main/java/com/delzoptimize/EntityCuller.java <<'EOF_4'
+          package com.delzoptimize;
+
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.entity.Entity;
+          import net.minecraftforge.client.event.RenderLivingEvent;
+          import net.minecraftforge.fml.common.eventhandler.SubscribeEvent;
+          import net.minecraftforge.fml.relauncher.Side;
+          import net.minecraftforge.fml.relauncher.SideOnly;
+
+          @SideOnly(Side.CLIENT)
+          public class EntityCuller {
+              @SubscribeEvent
+              public void onRenderLiving(RenderLivingEvent.Pre<?> e) {
+                  if (!OptConfig.cullEntities) return;
+                  Minecraft mc = Minecraft.getMinecraft();
+                  Entity view = mc.getRenderViewEntity();
+                  if (view == null || e.getEntity() == mc.player || e.getEntity() == view) return;
+                  double max = OptConfig.entityMaxDistance;
+                  if (e.getEntity().getDistanceSq(view) > max * max) {
+                      e.setCanceled(true);
+                  }
+              }
+          }
+          EOF_4
+          cat > proj/src/main/java/com/delzoptimize/FpsHandler.java <<'EOF_5'
+          package com.delzoptimize;
+
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.settings.GameSettings;
+          import net.minecraftforge.fml.common.eventhandler.SubscribeEvent;
+          import net.minecraftforge.fml.common.gameevent.TickEvent;
+          import net.minecraftforge.fml.relauncher.Side;
+          import net.minecraftforge.fml.relauncher.SideOnly;
+          import org.lwjgl.opengl.Display;
+
+          @SideOnly(Side.CLIENT)
+          public class FpsHandler {
+              private boolean done;
+
+              /** Ограничение FPS, когда окно свёрнуто / не в фокусе. */
+              @SubscribeEvent
+              public void onRender(TickEvent.RenderTickEvent e) {
+                  if (e.phase == TickEvent.Phase.END && OptConfig.unfocusedFps > 0 && !Display.isActive()) {
+                      Display.sync(OptConfig.unfocusedFps);
+                  }
+              }
+
+              /** Один раз после входа в мир применяем лёгкие настройки графики. */
+              @SubscribeEvent
+              public void onTick(TickEvent.ClientTickEvent e) {
+                  if (done || e.phase != TickEvent.Phase.END) return;
+                  Minecraft mc = Minecraft.getMinecraft();
+                  if (mc.world == null) return;
+                  done = true;
+                  if (!OptConfig.applyBoost) return;
+
+                  GameSettings gs = mc.gameSettings;
+                  gs.fancyGraphics = false;
+                  gs.clouds = 0;
+                  gs.entityShadows = false;
+                  if (gs.particleSetting == 0) gs.particleSetting = 1;
+                  if (gs.ambientOcclusion > 1) gs.ambientOcclusion = 1;
+                  if (gs.renderDistanceChunks > OptConfig.maxRenderDistance) {
+                      gs.setOptionFloatValue(GameSettings.Options.RENDER_DISTANCE, OptConfig.maxRenderDistance);
+                  }
+                  gs.mipmapLevels = 0; // меньше шанс битых текстур на эмуляторах OpenGL
+                  gs.saveOptions();
+                  mc.refreshResources();
+                  OptConfig.markBoostApplied();
+              }
+          }
+          EOF_5
+          cat > proj/src/main/java/com/delzoptimize/OptConfig.java <<'EOF_6'
+          package com.delzoptimize;
+
+          import net.minecraftforge.common.config.Configuration;
+          import net.minecraftforge.common.config.Property;
+
+          import java.io.File;
+
+          public class OptConfig {
+              public static Configuration cfg;
+              public static Property applyBoostProp;
+
+              // Частицы
+              public static boolean cullParticles;
+              public static int particleMaxDistance;
+              public static boolean particleCullBehind;
+              public static int particleMaxPerLayer;
+              public static int particleCheckInterval;
+
+              // Сущности
+              public static boolean cullEntities;
+              public static int entityMaxDistance;
+
+              // FPS
+              public static int unfocusedFps;
+
+              // Настройки графики (один раз)
+              public static boolean applyBoost;
+              public static int maxRenderDistance;
+
+              public static void load(File f) {
+                  cfg = new Configuration(f);
+                  cfg.load();
+                  String p = "particles";
+                  cullParticles = cfg.getBoolean("cullParticles", p, true, "Удалять частицы вдали / за спиной");
+                  particleMaxDistance = cfg.getInt("maxDistance", p, 16, 4, 128, "Макс. дистанция частиц (блоков)");
+                  particleCullBehind = cfg.getBoolean("cullBehind", p, true, "Удалять частицы за камерой");
+                  particleMaxPerLayer = cfg.getInt("maxPerLayer", p, 600, 100, 4000, "Лимит частиц на слой (в ваниле 4000)");
+                  particleCheckInterval = cfg.getInt("checkInterval", p, 2, 1, 20, "Проверка каждые N тиков");
+
+                  String e = "entities";
+                  cullEntities = cfg.getBoolean("cullEntities", e, true, "Не рисовать живые сущности дальше лимита");
+                  entityMaxDistance = cfg.getInt("maxDistance", e, 32, 8, 256, "Макс. дистанция отрисовки мобов (блоков)");
+
+                  String g = "general";
+                  unfocusedFps = cfg.getInt("unfocusedFps", g, 0, 0, 60, "FPS когда окно не в фокусе (0 = выкл)");
+                  applyBoost = cfg.getBoolean("applyBoostSettings", g, true,
+                          "Один раз применить лёгкие настройки графики (облака, тени, красивая графика), потом сбросится в false");
+                  applyBoostProp = cfg.get(g, "applyBoostSettings", true);
+                  maxRenderDistance = cfg.getInt("maxRenderDistance", g, 8, 2, 32, "Дальность прорисовки при применении настроек");
+                  if (cfg.hasChanged()) cfg.save();
+              }
+
+              public static void markBoostApplied() {
+                  applyBoostProp.set(false);
+                  cfg.save();
+              }
+          }
+          EOF_6
+          cat > proj/src/main/java/com/delzoptimize/ParticleCuller.java <<'EOF_7'
+          package com.delzoptimize;
+
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.particle.Particle;
+          import net.minecraft.client.particle.ParticleManager;
+          import net.minecraft.entity.Entity;
+          import net.minecraft.util.math.AxisAlignedBB;
+          import net.minecraft.util.math.Vec3d;
+          import net.minecraftforge.fml.common.eventhandler.SubscribeEvent;
+          import net.minecraftforge.fml.common.gameevent.TickEvent;
+          import net.minecraftforge.fml.relauncher.ReflectionHelper;
+          import net.minecraftforge.fml.relauncher.Side;
+          import net.minecraftforge.fml.relauncher.SideOnly;
+
+          import java.lang.reflect.Field;
+          import java.util.ArrayDeque;
+          import java.util.Iterator;
+
+          @SideOnly(Side.CLIENT)
+          public class ParticleCuller {
+              private static Field layersField;
+              private int tick;
+
+              static {
+                  try {
+                      layersField = ReflectionHelper.findField(ParticleManager.class, "fxLayers", "field_78876_b");
+                  } catch (Throwable t) {
+                      layersField = null;
+                  }
+              }
+
+              @SuppressWarnings("unchecked")
+              @SubscribeEvent
+              public void onTick(TickEvent.ClientTickEvent e) {
+                  if (e.phase != TickEvent.Phase.END || !OptConfig.cullParticles || layersField == null) return;
+                  if (++tick % OptConfig.particleCheckInterval != 0) return;
+
+                  Minecraft mc = Minecraft.getMinecraft();
+                  if (mc.world == null || mc.effectRenderer == null) return;
+                  Entity view = mc.getRenderViewEntity();
+                  if (view == null) return;
+
+                  ArrayDeque<Particle>[][] layers;
+                  try {
+                      layers = (ArrayDeque<Particle>[][]) layersField.get(mc.effectRenderer);
+                  } catch (Throwable t) {
+                      return;
+                  }
+
+                  Vec3d eye = view.getPositionEyes(1.0F);
+                  Vec3d look = view.getLook(1.0F);
+                  double maxD = OptConfig.particleMaxDistance;
+                  double maxD2 = maxD * maxD;
+                  boolean behind = OptConfig.particleCullBehind;
+                  int cap = OptConfig.particleMaxPerLayer;
+
+                  for (ArrayDeque<Particle>[] row : layers) {
+                      if (row == null) continue;
+                      for (ArrayDeque<Particle> dq : row) {
+                          if (dq == null || dq.isEmpty()) continue;
+
+                          int excess = dq.size() - cap;
+                          for (Iterator<Particle> it = dq.iterator(); it.hasNext(); ) {
+                              Particle p = it.next();
+                              if (excess > 0) { // самые старые идут первыми
+                                  p.setExpired();
+                                  excess--;
+                                  continue;
+                              }
+                              AxisAlignedBB bb = p.getBoundingBox();
+                              double dx = (bb.minX + bb.maxX) * 0.5 - eye.x;
+                              double dy = (bb.minY + bb.maxY) * 0.5 - eye.y;
+                              double dz = (bb.minZ + bb.maxZ) * 0.5 - eye.z;
+                              double d2 = dx * dx + dy * dy + dz * dz;
+                              if (d2 > maxD2) {
+                                  p.setExpired();
+                              } else if (behind && d2 > 16.0) {
+                                  double dot = dx * look.x + dy * look.y + dz * look.z;
+                                  // угол от направления взгляда больше ~99 градусов
+                                  if (dot < 0 && dot * dot > 0.0225 * d2) p.setExpired();
+                              }
+                          }
+                      }
+                  }
+              }
+          }
+          EOF_7
+          cat > proj/src/main/java/com/delzoptimize/TextureFixer.java <<'EOF_8'
+          package com.delzoptimize;
+
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.settings.KeyBinding;
+          import net.minecraft.command.CommandBase;
+          import net.minecraft.command.ICommandSender;
+          import net.minecraft.server.MinecraftServer;
+          import net.minecraft.util.text.TextComponentString;
+          import net.minecraftforge.client.ClientCommandHandler;
+          import net.minecraftforge.fml.client.registry.ClientRegistry;
+          import net.minecraftforge.fml.common.eventhandler.SubscribeEvent;
+          import net.minecraftforge.fml.common.gameevent.TickEvent;
+          import net.minecraftforge.fml.relauncher.Side;
+          import net.minecraftforge.fml.relauncher.SideOnly;
+          import org.lwjgl.input.Keyboard;
+
+          /** Быстрое лечение битых текстур: команда /fixtex и клавиша F8 перезагружают атлас текстур. */
+          @SideOnly(Side.CLIENT)
+          public class TextureFixer {
+              private final KeyBinding key = new KeyBinding("Fix textures", Keyboard.KEY_F8, "DelzOptimize");
+
+              public TextureFixer() {
+                  ClientRegistry.registerKeyBinding(key);
+                  ClientCommandHandler.instance.registerCommand(new CommandBase() {
+                      @Override
+                      public String getName() {
+                          return "fixtex";
+                      }
+
+                      @Override
+                      public String getUsage(ICommandSender sender) {
+                          return "/fixtex";
+                      }
+
+                      @Override
+                      public void execute(MinecraftServer server, ICommandSender sender, String[] args) {
+                          reload();
+                      }
+
+                      @Override
+                      public boolean checkPermission(MinecraftServer server, ICommandSender sender) {
+                          return true;
+                      }
+                  });
+              }
+
+              private static void reload() {
+                  final Minecraft mc = Minecraft.getMinecraft();
+                  mc.addScheduledTask(new Runnable() {
+                      @Override
+                      public void run() {
+                          if (mc.player != null) {
+                              mc.player.sendMessage(new TextComponentString("[DelzOptimize] Reloading textures..."));
+                          }
+                          mc.refreshResources();
+                      }
+                  });
+              }
+
+              @SubscribeEvent
+              public void onTick(TickEvent.ClientTickEvent e) {
+                  if (e.phase == TickEvent.Phase.END && key.isPressed()) {
+                      reload();
+                  }
+              }
+          }
+          EOF_8
+      - name: Build
+        working-directory: proj
+        run: gradle setupCIWorkspace build --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DelzOptimize-jar
+          path: proj/build/libs/*.jar
